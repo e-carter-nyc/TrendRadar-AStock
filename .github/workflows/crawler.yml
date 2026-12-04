@@ -3,41 +3,27 @@ name: Get Hot News
 on:
   schedule:
     # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-    # ⚠️ 试用版说明 / Trial Mode
+    # A 股产业情报定时采集计划（GitHub Actions 使用 UTC 时区）
+    #
+    # 采集频率：每 30 分钟运行一次（每小时第 08 和 38 分钟），避开整点/半点高峰拥堵。
+    # 推送控制：由 config/timeline.yaml 分离控制（默认静默采集入库，仅在 5 个北京时间
+    #          核心交易窗口及周末计划内触发飞书推送，每个窗口仅推 1 次，零重复轰炸）。
+    #
+    # ⚠️ 保留 TrendRadar 原生 7 天签到机制（不删除、不绕过）：
+    #    剩余 ≤ 1 天时会自动向飞书发送签到提醒；到期前运行一次 Check In 即可续期。
     # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-    #
-    # 🔄 运行机制 / How it works:
-    #    - 每个周期为 7 天，届时自动停止
-    #    - 运行 "Check In" 会重置周期（重新开始 7 天倒计时，而非累加）
-    #    - Each cycle is 7 days, then auto-stops
-    #    - "Check In" resets the cycle (restarts 7-day countdown, not cumulative)
-    #
-    # 💡 设计初衷 / Why this design:
-    #    如果 7 天都忘了签到，或许这些资讯对你来说并非刚需
-    #    适时的暂停，能帮你从信息流中抽离，给大脑留出喘息的空间
-    #    If you forget for 7 days, maybe you don't really need it
-    #    A timely pause helps you detach from the stream and gives your mind space
-    #
-    # 🙏 珍惜资源 / Respect shared resources:
-    #    GitHub Actions 是平台提供的公共资源，每次运行都会消耗算力
-    #    签到机制确保资源分配给真正需要的用户，感谢你的理解与配合
-    #    GitHub Actions is a shared public resource provided by the platform
-    #    Check-in ensures resources go to those who truly need it — thank you
-    #
-    # 🚀 长期使用请部署 Docker 版本 / For long-term use, deploy Docker version
-    #
-    # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-    #
-    # 📝 修改运行时间：只改第一个数字（0-59），表示每小时第几分钟运行
-    # 📝 Change time: Only modify the first number (0-59) = minute of each hour
-    #
-    # 示例 / Examples:
-    #   "15 * * * *"     → 每小时第15分钟 / minute 15 every hour
-    #   "30 0-14 * * *"  → 北京时间 8:00-22:00 每小时第30分钟 / Beijing 8am-10pm
-    #
-    - cron: "33 * * * *"
+    - cron: "8,38 * * * *"
 
   workflow_dispatch:
+    inputs:
+      force_push:
+        description: "立即强制推送一次到飞书（忽略静默时间段，用于临时盘中速览或验收测试）"
+        type: boolean
+        default: false
+      test_alert:
+        description: "发送一条飞书运维告警通路自检消息"
+        type: boolean
+        default: false
 
 concurrency:
   group: crawler-${{ github.ref_name }}
@@ -60,6 +46,7 @@ jobs:
           clean: true
 
       - name: Check Expiration
+        id: expiration
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -69,6 +56,8 @@ jobs:
           TOTAL=$(gh api "$API_URL" --jq '.total_count')
           if [ -z "$TOTAL" ] || [ "$TOTAL" -eq 0 ]; then
             echo "No previous runs found, skipping expiration check"
+            echo "days_left=7" >> "$GITHUB_OUTPUT"
+            echo "expired=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -84,35 +73,18 @@ jobs:
             if [ $DIFF_SECONDS -gt $LIMIT_SECONDS ]; then
               echo "⚠️ 试用期已结束，请运行 'Check In' 签到续期"
               echo "⚠️ Trial expired. Run 'Check In' to renew."
+              echo "days_left=0" >> "$GITHUB_OUTPUT"
+              echo "expired=true" >> "$GITHUB_OUTPUT"
               gh workflow disable "$WORKFLOW_FILE"
               exit 1
             else
               DAYS_LEFT=$(( (LIMIT_SECONDS - DIFF_SECONDS) / 86400 ))
               echo "✅ 试用期剩余 ${DAYS_LEFT} 天，到期前请运行 'Check In' 签到续期"
               echo "✅ Trial: ${DAYS_LEFT} days left. Run 'Check In' before expiry to renew."
+              echo "days_left=${DAYS_LEFT}" >> "$GITHUB_OUTPUT"
+              echo "expired=false" >> "$GITHUB_OUTPUT"
             fi
           fi
-
-
-      # --------------------------------------------------------------------------------
-      # 🚦 TRAFFIC CONTROL / 流量控制
-      # --------------------------------------------------------------------------------
-      # EN: Generates a random delay between 1 and 300 seconds (5 minutes).
-      #     Critical for load balancing.
-      #
-      # CN: 生成 1 到 300 秒（5分钟）之间的随机延迟。
-      #     这对负载均衡至关重要。
-      # - name: Random Delay (Traffic Control)
-      #   if: success()
-      
-
-
-      #   run: |
-      #     echo "🎲 Traffic Control: Generating random delay..."
-      #     DELAY=$(( ( RANDOM % 300 )  + 1 ))
-      #     echo "⏸️  Sleeping for ${DELAY} seconds to spread the load..."
-      #     sleep ${DELAY}s
-      #     echo "▶️  Delay finished. Starting crawler..."
 
       - name: Set up Python
         if: success()
@@ -131,12 +103,14 @@ jobs:
       - name: Verify required files
         if: success()
         run: |
-          if [ ! -f config/config.yaml ]; then
-            echo "Error: Config missing"
-            exit 1
-          fi
+          for f in config/config.yaml config/frequency_words.txt config/timeline.yaml; do
+            if [ ! -f "$f" ]; then
+              echo "Error: Required config missing: $f"
+              exit 1
+            fi
+          done
 
-      - name: Run crawler
+      - name: Run crawler (with retry)
         if: success()
         env:
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
@@ -155,33 +129,86 @@ jobs:
           NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
           BARK_URL: ${{ secrets.BARK_URL }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
-          # 通用Webhook配置
           GENERIC_WEBHOOK_URL: ${{ secrets.GENERIC_WEBHOOK_URL }}
           GENERIC_WEBHOOK_TEMPLATE: ${{ secrets.GENERIC_WEBHOOK_TEMPLATE }}
-          # AI 配置（ai_analysis 和 ai_translation 共享模型配置）
           AI_ANALYSIS_ENABLED: ${{ secrets.AI_ANALYSIS_ENABLED }}
           AI_API_KEY: ${{ secrets.AI_API_KEY }}
           AI_MODEL: ${{ secrets.AI_MODEL }}
           AI_API_BASE: ${{ secrets.AI_API_BASE }}
-          # 远程存储配置
           S3_BUCKET_NAME: ${{ secrets.S3_BUCKET_NAME }}
           S3_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
           S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
           S3_ENDPOINT_URL: ${{ secrets.S3_ENDPOINT_URL }}
           S3_REGION: ${{ secrets.S3_REGION }}
+          SCHEDULE_ENABLED: ${{ github.event_name == 'workflow_dispatch' && inputs.force_push && 'false' || '' }}
           GITHUB_ACTIONS: true
-        run: uv run python -m trendradar
+        run: |
+          MAX_ATTEMPTS=2
+          for ATTEMPT in $(seq 1 $MAX_ATTEMPTS); do
+            echo "🚀 启动 TrendRadar 采集（第 ${ATTEMPT}/${MAX_ATTEMPTS} 次尝试）..."
+            if uv run python -m trendradar; then
+              echo "✅ TrendRadar 运行完成"
+              exit 0
+            fi
+            if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; then
+              echo "⚠️ 第 ${ATTEMPT} 次运行失败，15 秒后自动重试..."
+              sleep 15
+            fi
+          done
+          echo "❌ TrendRadar 重试 ${MAX_ATTEMPTS} 次后仍失败"
+          exit 1
 
-      # --------------------------------------------------------------------------------
-      # ☁️ CLOUDFLARE PAGES DEPLOY / 部署到 Cloudflare Pages（可选）
-      # --------------------------------------------------------------------------------
-      # 将爬虫生成的 index.html 自动部署到 Cloudflare Pages，国内访问比 GitHub Pages 更快。
-      # 仅当下面三个 Secrets 均已配置时才会执行，缺任意一个则自动跳过，不影响其它流程：
-      #   - CLOUDFLARE_API_TOKEN     权限：Account → Cloudflare Pages → Edit
-      #   - CLOUDFLARE_ACCOUNT_ID    Cloudflare 账户 ID
-      #   - CLOUDFLARE_PROJECT_NAME  Cloudflare Pages 项目名（需提前在 Dashboard 创建）
-      # 配置教程详见 README「自动部署到 Cloudflare Pages」章节。
-      # --------------------------------------------------------------------------------
+      - name: Post-run archive export, config backup & health monitor
+        if: success()
+        continue-on-error: true
+        env:
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          S3_BUCKET_NAME: ${{ secrets.S3_BUCKET_NAME }}
+          S3_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
+          S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
+          S3_ENDPOINT_URL: ${{ secrets.S3_ENDPOINT_URL }}
+          S3_REGION: ${{ secrets.S3_REGION }}
+          DAYS_LEFT: ${{ steps.expiration.outputs.days_left }}
+        run: uv run python scripts/astock_ops.py post-run
+
+      - name: Test ops alert channel (manual option)
+        if: success() && github.event_name == 'workflow_dispatch' && inputs.test_alert
+        env:
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+        run: uv run python scripts/astock_ops.py test-alert
+
+      - name: Notify Feishu on workflow failure or trial expiry
+        if: failure()
+        continue-on-error: true
+        env:
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          TRIAL_EXPIRED: ${{ steps.expiration.outputs.expired }}
+        run: |
+          if [ -x ".venv/bin/python" ]; then
+            .venv/bin/python scripts/astock_ops.py notify-failure
+          else
+            python3 -c '
+          import json, os, urllib.request
+          url = os.environ.get("FEISHU_WEBHOOK_URL", "").split(";")[0].strip()
+          if not url:
+              raise SystemExit(0)
+          repo = os.environ.get("GITHUB_REPOSITORY", "")
+          run_id = os.environ.get("GITHUB_RUN_ID", "")
+          expired = os.environ.get("TRIAL_EXPIRED", "false").lower() == "true"
+          text = (
+              f"🚨 TrendRadar 7天签到已到期，请立即签到续期：\n1. 打开 https://github.com/{repo}/actions/workflows/clean-crawler.yml 点 Run workflow\n2. 再打开 Get Hot News 点 Enable workflow"
+              if expired else
+              f"🚨 TrendRadar 云端采集工作流运行失败，请查看日志：\nhttps://github.com/{repo}/actions/runs/{run_id}"
+          )
+          req = urllib.request.Request(
+              url,
+              data=json.dumps({"msg_type": "text", "content": {"text": text}}).encode("utf-8"),
+              headers={"Content-Type": "application/json"},
+          )
+          urllib.request.urlopen(req, timeout=15)
+          '
+          fi
+
       - name: Check Cloudflare config
         if: success()
         id: cf_check
